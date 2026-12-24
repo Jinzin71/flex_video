@@ -10,7 +10,7 @@ KL, KS, STL, STS, CAP = (.3, .4, .5), (.6, .7, .9), .5, .3, .8
 SLOT = {"A": (0, 1, 5), "B": (0, 2, 4), "C": (1, 1, 1)}
 
 @njit
-def account(LO, LH, LL, LC, SO, SH, SL, SC, nb, RL, RS, w, sig, slot, cost, slip, first, ex, kl, ks, wt):
+def account(LO, LH, LL, LC, SO, SH, SL, SC, nb, RL, RS, w, sig, slot, cost, slip, first, ex, kl, ks, wt, stl, sts):
     """실계좌형 모의: 매일 시가에 전량 현금화 -> 평가액 x 비중 / 3 을 분할별로 투입, 수량 보유. first: 주문 가능한 첫 분, ex: 마감 주문 체결(0 종가, k>0 마감 k분 전 시가).
     strategy_v2.sim3 와 독립적으로 작성. 반환: 종가 평가 일수익, 편도 거래금액/평가액, 진입 수"""
     n = len(nb); r = np.zeros(n); tv = np.zeros(n); nt = 0; cash = 1.; Q = len(slot); q = np.zeros(Q); V = 1.
@@ -33,8 +33,8 @@ def account(LO, LH, LL, LC, SO, SH, SL, SC, nb, RL, RS, w, sig, slot, cost, slip
                         continue
                 if hL or hS:
                     if hL and hS: hS = SO[i, b] / tS > LO[i, b] / tL; hL = not hS
-                    if hL: side = 1; dL = True; p = max(tL, LO[i, b]); sp = p - STL * RL[i]; c = LC[i, b]; bad = LO[i, b] >= tL and LL[i, b] <= sp
-                    else: side = 2; dS = True; p = max(tS, SO[i, b]); sp = p - STS * RS[i]; c = SC[i, b]; bad = SO[i, b] >= tS and SL[i, b] <= sp
+                    if hL: side = 1; dL = True; p = max(tL, LO[i, b]); sp = p - stl * RL[i]; c = LC[i, b]; bad = LO[i, b] >= tL and LL[i, b] <= sp
+                    else: side = 2; dS = True; p = max(tS, SO[i, b]); sp = p - sts * RS[i]; c = SC[i, b]; bad = SO[i, b] >= tS and SL[i, b] <= sp
                     if swap == 0: dL = True; dS = True
                     ent = p; u = money * (1 - cost) / (p * (1 + slip)); tv[i] += money; money = 0.; nt += 1
                     if c <= sp or bad: a = u * sp * (1 - slip); money = a * (1 - cost); tv[i] += a; side = 0
@@ -54,7 +54,7 @@ def backtest(D, cost=.0004, slip=0., first=0, ex=0, filt=False, full=False, kl=K
     sg = signals(D); RS = D.RS
     if filt: q = np.r_[0., np.nan_to_num(ratio(D.cL, 62), nan=0.)[:-1]]; RS = np.where(q < .5, RS, 0.)
     T = [(a, b, v) for a, b in zip(kl, ks) for v in SLOT.values()]; sl = np.array([t[2][:2] for t in T], np.int64); sig = np.ascontiguousarray(sg[[t[2][2] for t in T]])
-    r, tv, nt = account(*D.L, *D.S, D.nb, D.RL, RS, weight(D.vol), sig, sl, cost, slip, first, ex, np.array([t[0] for t in T]), np.array([t[1] for t in T]), np.full(len(T), 1 / len(T))); r = pd.Series(r, D.days)["2012":]; return (r, pd.Series(tv, D.days)["2012":], nt) if full else r
+    r, tv, nt = account(*D.L, *D.S, D.nb, D.RL, RS, weight(D.vol), sig, sl, cost, slip, first, ex, np.array([t[0] for t in T]), np.array([t[1] for t in T]), np.full(len(T), 1 / len(T)), STL, STS); r = pd.Series(r, D.days)["2012":]; return (r, pd.Series(tv, D.days)["2012":], nt) if full else r
 
 def daily():
     """완결된 일봉만 (장중이면 오늘 봉 제외)"""

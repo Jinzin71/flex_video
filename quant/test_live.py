@@ -6,7 +6,7 @@ D = Data(); sg = signals(D)
 for kl, ks in zip(KL, KS):
     for k, (sw, kp, s) in SLOT.items():
         g = grid2(D, np.array([[kl, ks, STL, STS, sw, kp, 0, s, 390.]]), .0005)[0]
-        r, _, _ = account(*D.L, *D.S, D.nb, D.RL, D.RS, np.ones(D.n), np.ascontiguousarray(sg[[s]]), np.array([[sw, kp]]), .0005, 0., 0, 0, np.array([kl]), np.array([ks]), np.ones(1))
+        r, _, _ = account(*D.L, *D.S, D.nb, D.RL, D.RS, np.ones(D.n), np.ascontiguousarray(sg[[s]]), np.array([[sw, kp]]), .0005, 0., 0, 0, np.array([kl]), np.array([ks]), np.ones(1), STL, STS)
         assert np.abs(r - g).max() < 1e-9, (kl, k)
 I = np.arange(D.n); LO, LH, LL, LC = D.L; L = pd.DataFrame(dict(high=LH.max(1), low=LL.min(1), close=D.cL), D.days); S = pd.DataFrame(dict(high=D.S[1].max(1), low=D.S[2].min(1), close=D.S[3][I, D.nb - 1]), D.days); w = weight(D.vol)
 for i in range(300, D.n, 7):
