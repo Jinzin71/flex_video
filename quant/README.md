@@ -1,5 +1,7 @@
 # SOXL/SOXS 돌파 + 오버나잇 + 마감반전 전략
 
+> 매매법 상태와 과최적화 검사 결과는 [STRATEGIES.md](STRATEGIES.md) 를 보세요.
+
 실행: `pip install numba pandas polars pyarrow` → `python fetch_data.py` (TWELVEDATA_API_KEY 필요) → `python backtest.py`
 
 ## 규칙 (워크포워드가 해마다 거의 똑같이 고른 형태)
