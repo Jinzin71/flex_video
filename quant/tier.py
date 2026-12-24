@@ -17,7 +17,7 @@ def feats(c, p):
             for i in range(sN, n): B[j, i] = np.sort(c[i - sN:i])[sk - 1]
     return R, B
 @njit
-def tier(c, R, B, p, K, W, g, H, whole, cost, s0, ret, ex):
+def tier(c, R, B, p, K, W, g, H, whole, cost, s0, ret, ex, rebuy=0):
     """H 보유기한(거래일). whole=1: 첫 매수 기준으로 엔진 전체 청산, 0: 티어별"""
     n = len(c); q = np.zeros((4, 12)); b = np.zeros((4, 12)); d = np.zeros((4, 12), np.int64); cnt = np.zeros(4, np.int64); cash = 1.; V = 1.
     for i in range(s0, n):
@@ -29,13 +29,13 @@ def tier(c, R, B, p, K, W, g, H, whole, cost, s0, ret, ex):
                 w = 0; av = A / Q
                 for z in range(cnt[j]):
                     t = b[j, z] * (1 + p[j, 6]) if p[j, 7] > 0 else max(B[j, i], av * (1 + p[j, 6])) if p[j, 6] > -1 else B[j, i]
-                    if c[i] >= t or i - (first if whole else d[j, z]) >= H[j]: cash += q[j, z] * c[i] * (1 - cost); sold = True
+                    if c[i] >= t or i - (first if whole[j] else d[j, z]) >= H[j]: cash += q[j, z] * c[i] * (1 - cost); sold = True
                     else: q[j, w] = q[j, z]; b[j, w] = b[j, z]; d[j, w] = d[j, z]; w += 1
                 cnt[j] = w
-            if not sold and cnt[j] < K[j] and p[j, 1] <= R[j, i - 1] <= p[j, 2] and c[i] <= c[i - 1] * (1 + p[j, 3]):
+            if (rebuy or not sold) and cnt[j] < K[j] and p[j, 1] <= R[j, i - 1] <= p[j, 2] and c[i] <= c[i - 1] * (1 + p[j, 3]):
                 tot = 0.
-                for z in range(K[j]): tot += g ** z
-                a = min(cash, V * W[j] * g ** cnt[j] / tot)
+                for z in range(K[j]): tot += g[j] ** z
+                a = min(cash, V * W[j] * g[j] ** cnt[j] / tot)
                 if a > 1e-9: z = cnt[j]; q[j, z] = a * (1 - cost) / c[i]; b[j, z] = c[i]; d[j, z] = i; cnt[j] += 1; cash -= a
         v = cash
         for j in range(4):
@@ -44,5 +44,5 @@ def tier(c, R, B, p, K, W, g, H, whole, cost, s0, ret, ex):
 def sleeve(c, p=PH, W=.25, g=(1.5, 2.), H=(5, 10, 20), cost=.0004, whole=0, K=TIER, s0=200):
     R, B = feats(c, p); a = np.zeros(len(c)); x = a.copy(); m = 0
     for gg in g:
-        for h in H: r, e = np.zeros(len(c)), np.zeros(len(c)); tier(c, R, B, p, K, np.full(4, W), gg, np.full(4, h, np.int64), whole, cost, s0, r, e); a += r; x += e; m += 1
+        for h in H: r, e = np.zeros(len(c)), np.zeros(len(c)); tier(c, R, B, p, K, np.full(4, W), np.full(4, float(gg)), np.full(4, h, np.int64), np.full(4, whole, np.int64), cost, s0, r, e); a += r; x += e; m += 1
     return a / m, x / m
