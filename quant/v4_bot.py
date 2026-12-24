@@ -1,9 +1,11 @@
 """v4 자동매매 봇. 기본은 모의(paper): 실제 주문이 나가지 않는다.
   python v4_bot.py check   [--broker ...]             연결·잔고·시세 확인 (주문 없음)
-  python v4_bot.py run     --capital 10000 [--broker paper|kis-paper|kis-live] [--once]
+  python v4_bot.py run     --capital 10000 [--broker paper|meritz-paper|meritz-live] [--fee 0.04] [--once]
+  python v4_bot.py trial   --broker meritz-live        실제 주문 시험: SOXS 1주를 10% 낮은 값에 걸고 바로 취소
   python v4_bot.py status | stop | flatten | adopt     (같은 --broker 지정)
      stop: 포지션을 둔 채 거래 중단 / flatten: 전량 매도 후 중단 / adopt: 실제 잔고를 봇 기록으로 받아들임
-kis-live 는 환경변수 V4_LIVE_CONFIRM=real-money 도 있어야 실행된다. 자세한 설명은 BOT.md"""
+paper: 야후 시세 + 내부 모의 / meritz-paper: 메리츠 실시간 시세 + 내부 모의 (주문 안 나감) / meritz-live: 실제 주문
+meritz-live 는 환경변수 V4_LIVE_CONFIRM=real-money 도 있어야 실행된다. 자세한 설명은 BOT.md"""
 import argparse, json, logging, os, sys, time, numpy as np, pandas as pd
 from live import state as day_stats, decide, SLOT
 from v4_core import Day, crowd
@@ -25,7 +27,7 @@ def history():
 
 class Bot:
     POLL, BAND, STALE, LOSS = 5, .003, 90, .20     # 시세 간격(초), 지정가 여유, 시세 유효(초), 하루 손실 한도
-    def __init__(s, broker, feed, path, capital=None, clock=None, hist=history):
+    def __init__(s, broker, feed, path, capital=None, clock=None, hist=history, fee=None):
         s.b, s.feed, s.path, s.clock, s.hist = broker, feed, path, clock or Clock(), hist; s.new = not os.path.exists(path); s.lastq = {}
         if s.new:
             if not capital: raise SystemExit("처음 실행할 때는 --capital (달러) 이 필요합니다")
@@ -34,6 +36,8 @@ class Bot:
         else:
             s.st = json.load(open(path))
             if capital: log.warning("이미 시작한 봇이라 --capital 은 무시합니다 (현재 기록 현금 %.2f)", s.st["cash"])
+        if fee is not None: s.st["fee"] = fee
+        s.fee = s.st.setdefault("fee", v4_core.FEE)
     def save(s): t = s.path + ".tmp"; json.dump(s.st, open(t, "w"), indent=1); os.replace(t, s.path)
     def halt(s, why): s.st["halted"] = why; s.save(); raise Halt(why)
     # ---- 시세
@@ -54,33 +58,43 @@ class Bot:
             p = s.quote(sym)
             if p is None: s.clock.sleep(2); continue
             lim = round(p * (1 + s.BAND if side == "buy" else 1 - s.BAND), 2)
-            if side == "buy": left = min(left, int(min(s.st["cash"], s.b.buying_power(sym, lim)) / (lim * (1 + v4_core.FEE))))
-            if left <= 0: return
-            before = set(s.b.recent(sym, side, left)) if s.b.name != "paper" else set()
+            try:
+                if side == "buy":
+                    bp = s.b.buying_power(sym, lim); can = int(min(s.st["cash"], bp) / (lim * (1 + s.fee)))
+                    if can < left and bp < s.st["cash"]: log.warning("증권사 주문가능금액 $%.2f 이 봇 기록 현금 $%.2f 보다 적어 %d주만 삽니다", bp, s.st["cash"], can)
+                    left = min(left, can)
+                if left <= 0: return
+                before = set(s.b.recent(sym, side, left)) if s.b.name != "paper" else set()
+            except BrokerError as e: log.error("주문 전 조회 실패 %s %s: %s", side, sym, e); s.clock.sleep(2); continue
             try: oid = s.b.submit(sym, side, left, lim)
             except BrokerError as e: log.error("주문 거절 %s %s %d: %s", side, sym, left, e); s.clock.sleep(2); continue
             except UnknownOrder as e:
                 log.error("주문 접수 여부 불명: %s", e); new = []
                 for _ in range(3):
-                    s.clock.sleep(4); new = [o for o in s.b.recent(sym, side, left) if o not in before]
+                    s.clock.sleep(4)
+                    try: new = [o for o in s.b.recent(sym, side, left) if o not in before]
+                    except BrokerError as x: log.error("주문내역 조회 실패: %s", x)
                     if new: break
                 if len(new) != 1: s.halt(f"{side} {sym} {left}주 주문의 접수 여부를 확인하지 못했습니다. 증권사 앱에서 확인하세요")
                 oid = new[0]
             r = s._wait(oid, sym, left); sg = 1 if side == "buy" else -1
             if r["filled"]:
-                a = r["filled"] * r["avg"]; s.st["cash"] -= sg * a + a * v4_core.FEE; s.st["pos"][sym] += sg * r["filled"]; left -= r["filled"]; s.save(); log.info("체결 %s %s %d주 @ %.4f (기준가 %.2f)", side, sym, r["filled"], r["avg"], p)
+                a = r["filled"] * r["avg"]; s.st["cash"] -= sg * a + a * s.fee; s.st["pos"][sym] += sg * r["filled"]; left -= r["filled"]; s.save(); log.info("체결 %s %s %d주 @ %.4f (기준가 %.2f)", side, sym, r["filled"], r["avg"], p)
             if left <= 0: return
         log.error("미체결 %s %s %d주", side, sym, left)
+    def _status(s, oid, sym):
+        try: return s.b.status(oid, sym)
+        except BrokerError as e: log.warning("주문 상태 조회 실패: %s", e); return dict(found=False, filled=0, avg=0., open=None)
     def _wait(s, oid, sym, qty):
         for _ in range(6):
-            r = s.b.status(oid, sym)
+            r = s._status(oid, sym)
             if r["found"] and (r["filled"] >= qty or r["open"] == 0): return r
             s.clock.sleep(1.5)
         try: s.b.cancel(oid, sym, qty - r["filled"])
         except (BrokerError, UnknownOrder) as e: log.warning("취소 응답: %s", e)
         last = None
         for _ in range(6):
-            s.clock.sleep(1.5); r = s.b.status(oid, sym)
+            s.clock.sleep(1.5); r = s._status(oid, sym)
             if r["found"] and (r["filled"] >= qty or r["open"] == 0): return r
             last = r
         s.halt(f"주문 {oid} ({sym}) 이 끝났는지 확인하지 못했습니다: {last}")
@@ -151,7 +165,7 @@ class Bot:
         if H is not None:
             c = H[0].close; i0 = int(c.index.searchsorted(pd.Timestamp(st["start"]))); st["px"][key] = q[0] / float(c.iloc[-1]); px = np.array([np.nan] + [c.iloc[i - 1] * st["px"].get(str(c.index[i].date()), np.nan) for i in range(1, len(c))] + [q[0]]); st["xp"] = float(crowd(np.r_[c.values, q[0]], px, i0)[1][-1]); st["crowd"] = int(st["xp"] * E / q[0])
         else: log.error("일봉이 없어 CROWD 는 오늘 그대로 둡니다"); st["xp"] = min(1., st["crowd"] * q[0] / E)
-        tot = int((st["xp"] + (1 - st["xp"]) * f) * E * (1 - v4_core.FEE - v4_core.SLIP) / q[0]); D["slots"] = d.dump(); s.save()
+        tot = int((st["xp"] + (1 - st["xp"]) * f) * E * (1 - s.fee - v4_core.SLIP) / q[0]); D["slots"] = d.dump(); s.save()
         if abs(tot - st["pos"]["SOXL"]) * q[0] < .003 * E and st["pos"]["SOXS"] == 0: tot = st["pos"]["SOXL"]
         s.to(max(tot, 0), 0); D["phase"] = "done"; st["ref"] = q[0]; st["eq"] = s.equity(*q); s.save(); log.info("마감 정리 완료. 평가액 $%.2f, SOXL %d주 (CROWD 비중 %.0f%%, v3 야간 %.0f%%)", st["eq"], st["pos"]["SOXL"], 100 * st["xp"], 100 * f); s.clock.sleep(10); s.reconcile()
     def _hist(s, prev, op):
@@ -190,8 +204,16 @@ class Bot:
             s.clock.sleep(5)
         log.error("마감 신호 자료가 부족해 v3 야간 보유를 쉽니다"); return no
 
+def trial(b, wait=2.):
+    """실계좌로 주문·조회·취소 응답을 확인한다. 체결되지 않을 가격이라 정상이면 돈이 들지 않는다"""
+    p, t = b.quote("SOXS"); age = (pd.Timestamp.now("UTC") - t).total_seconds()
+    if age > 90: raise SystemExit(f"시세가 {age:.0f}초 전 것입니다. 미국 정규장 중에 실행하세요")
+    lim = round(p * .9, 2); print(f"SOXS 현재가 {p:.2f}, 1주 매수를 {lim:.2f} 에 접수합니다"); oid = b.submit("SOXS", "buy", 1, lim); print("접수 번호", oid); time.sleep(wait); r = b.status(oid, "SOXS"); print("접수 후:", r); ok = r["found"] and r["open"] == 1 and not r["filled"]
+    if not r["filled"]: b.cancel(oid, "SOXS", 1); time.sleep(wait); r = b.status(oid, "SOXS"); print("취소 후:", r)
+    ok = ok and r["found"] and r["open"] == 0 and not r["filled"]; print("정상: 주문, 조회, 취소가 예상대로 동작합니다" if ok else "예상과 다릅니다. 메리츠 앱에서 주문을 직접 확인하고 봇을 실행하지 마세요"); return ok
+
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("cmd", choices=["check", "run", "status", "stop", "flatten", "adopt"]); p.add_argument("--broker", choices=["paper", "kis-paper", "kis-live"], default="paper"); p.add_argument("--capital", type=float); p.add_argument("--once", action="store_true", help="하루만 실행"); a = p.parse_args()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("cmd", choices=["check", "run", "status", "stop", "flatten", "adopt", "trial"]); p.add_argument("--broker", choices=["paper", "meritz-paper", "meritz-live"], default="paper"); p.add_argument("--capital", type=float); p.add_argument("--once", action="store_true", help="하루만 실행"); p.add_argument("--fee", type=float, help="편도 수수료 %% (기본 0.04)"); p.add_argument("--confirm-warnings", action="store_true", help="증권사 주문 경고(금액 등)를 자동으로 확인하고 접수"); a = p.parse_args()
     os.chdir(os.path.dirname(os.path.abspath(__file__))); os.makedirs("data", exist_ok=True); path = f"data/bot_{a.broker}.json"; logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[logging.StreamHandler(), logging.FileHandler(f"data/bot_{a.broker}.log", encoding="utf-8")])
     if a.cmd == "status": print(open(path).read() if os.path.exists(path) else "아직 시작하지 않았습니다"); return
     if a.cmd == "stop": open(path + ".STOP", "w").close(); print("중단 요청을 남겼습니다. 포지션은 그대로 둡니다."); return
@@ -200,13 +222,17 @@ def main():
     except OSError:
         if a.cmd == "flatten": open(path + ".FLATTEN", "w").close(); print("실행 중인 봇에 전량 매도를 요청했습니다."); return
         raise SystemExit("같은 봇이 이미 실행 중입니다")
-    if a.broker == "kis-live" and a.cmd in ("run", "flatten") and os.environ.get("V4_LIVE_CONFIRM") != "real-money": raise SystemExit("실제 돈으로 주문합니다. 이해했다면 V4_LIVE_CONFIRM=real-money 를 설정하세요")
-    feed = YahooFeed(); b = PaperBroker(feed, "data/bot_paper_account.json") if a.broker == "paper" else KisBroker(a.broker == "kis-live")
+    if a.broker == "meritz-live" and a.cmd in ("run", "flatten", "trial") and os.environ.get("V4_LIVE_CONFIRM") != "real-money": raise SystemExit("실제 돈으로 주문합니다. 이해했다면 V4_LIVE_CONFIRM=real-money 를 설정하세요")
+    if a.fee is not None and not 0 <= a.fee < 1: raise SystemExit("--fee 는 퍼센트입니다. 예: 0.04")
+    feed = YahooFeed(); m = MeritzBroker(confirm=a.confirm_warnings) if a.broker != "paper" else None; b = m if a.broker == "meritz-live" else PaperBroker(m or feed, f"data/bot_{a.broker}_account.json")
+    if a.cmd == "trial":
+        if a.broker != "meritz-live": raise SystemExit("trial 은 --broker meritz-live 에서만 씁니다")
+        trial(b); return
     if a.cmd == "check":
-        for k in SY: q, t = b.quote(k); y, ty = feed.quote(k); print(f"{k}: 증권사 {q:.2f}, 야후 {y:.2f} ({ty.tz_convert(ET):%m-%d %H:%M:%S}), 차이 {abs(q/y-1):.2%}")
-        print("보유:", b.positions() or "없음", "| 주문가능 $", b.buying_power("SOXL", q)); L, S = history(); print("일봉 마지막:", L.index[-1].date(), day_stats(L, S)); return
+        for k in SY: q, t = b.quote(k); y, ty = feed.quote(k); print(f"{k}: {b.name} {q:.2f} ({t.tz_convert(ET):%m-%d %H:%M:%S}, {(pd.Timestamp.now('UTC') - t).total_seconds():.0f}초 전), 야후 {y:.2f} ({ty.tz_convert(ET):%m-%d %H:%M:%S}), 차이 {abs(q/y-1):.2%}")
+        z = m or b; print("보유:", z.positions() or "없음", "| 주문가능 $", z.buying_power("SOXL", q)); L, S = history(); print("일봉 마지막:", L.index[-1].date(), day_stats(L, S)); return
     try:
-        bot = Bot(b, feed, path, a.capital)
+        bot = Bot(b, feed, path, a.capital, fee=None if a.fee is None else a.fee / 100)
         if a.cmd == "adopt":
             m = b.positions(); bot.st["pos"] = {k: m.get(k, 0) for k in SY}; bot.st["crowd"] = min(bot.st["crowd"], bot.st["pos"]["SOXL"]); bot.st["halted"] = None; bot.st["ref"] = None
             if a.capital: bot.st["cash"] = a.capital

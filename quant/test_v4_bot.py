@@ -79,38 +79,86 @@ def test_loss_limit_and_stop(tmp_path):
     with pytest.raises(Halt, match="손실 한도"): play(c, f, bot, cur, i0)
     assert not b.positions(); c, f, b, bot, cur, _ = make(tmp_path / "x" if (tmp_path / "x").mkdir() is None else 0); open(bot.path + ".FLATTEN", "w").close()
     with pytest.raises(Halt, match="FLATTEN"): play(c, f, bot, cur, i0)
-# ---- 한국투자증권 연결부: 가짜 서버
+def test_broker_errors_do_not_crash_or_duplicate(tmp_path):
+    """상태·잔고 조회가 가끔 실패해도 봇이 죽지 않고 장부가 맞아야 한다"""
+    c, f, b, bot, cur, _ = make(tmp_path, Rough); b.mode = ""; n = [0]
+    def flaky(g):
+        def h(*a):
+            n[0] += 1
+            if n[0] % 3 == 0: raise BrokerError("일시 오류")
+            return g(*a)
+        return h
+    b.status, b.buying_power, b.recent = flaky(b.status), flaky(b.buying_power), flaky(b.recent)
+    for i in range(i0, i0 + 6): play(c, f, bot, cur, i); assert b.positions() == {k: v for k, v in bot.st["pos"].items() if v}
+    assert n[0] > 30
+def test_fee_option(tmp_path):
+    c, f, b, bot, cur, _ = make(tmp_path); assert bot.fee == v4_core.FEE; f.set(i0); c.t = f.op; bot.save(); x = Bot(b, f, bot.path, None, c, fee=.0001); p = f.quote("SOXL")[0] * 1.0005; x.order("SOXL", "buy", 10); assert abs(100000 - x.st["cash"] - 10 * p * 1.0001) < 1e-6
+    x.save(); assert Bot(b, f, bot.path, None, c).fee == .0001
+# ---- 메리츠증권 연결부: 공식 명세의 응답 형식을 흉내 낸 가짜 서버
 class R:
-    def __init__(s, j, code=200): s.j, s.status_code, s.headers = j, code, {}
-    def json(s): return s.j
-    def raise_for_status(s): pass
+    def __init__(s, j, code=200): s.j, s.status_code = j, code
+    def json(s):
+        if s.j is None: raise ValueError
+        return s.j
 class Http:
-    def __init__(s): s.calls = []; s.orders = []; s.fail = None
-    def post(s, u, **k): return R(dict(access_token="t", expires_in=86400))
-    def request(s, m, u, headers, timeout, params=None, data=None):
-        tr = headers["tr_id"]; body = params or json.loads(data); s.calls.append((m, u, tr, body)); ok = lambda **k: R(dict(rt_cd="0", **k))
-        if s.fail and tr[1:] in ("TTT1002U", "TTT1006U", "TTT1001U"): raise requests.Timeout()
-        if "ccnl" in u: return ok(output=s.orders)
-        if "balance" in u: return ok(output1=[dict(ovrs_pdno="SOXL", ovrs_cblc_qty="12"), dict(ovrs_pdno="AAPL", ovrs_cblc_qty="3")])
-        if "psamount" in u: return ok(output=dict(ovrs_ord_psbl_amt="1000.5"))
-        if "price" in u: return ok(output=dict(last=str(40 + len(s.calls) / 100), tvol="5"))
-        if u.endswith("/order"):
-            s.orders.append(dict(odno="0000000077", orgn_odno="", pdno=body["PDNO"], sll_buy_dvsn_cd="02" if tr.endswith("1002U") else "01", ft_ord_qty=body["ORD_QTY"], ft_ccld_qty="3", ft_ccld_unpr3="40.1200", nccs_qty=str(int(body["ORD_QTY"]) - 3), rjct_rson_name="")); return ok(output=dict(ODNO="0000000077"))
-        return ok(output={})
+    def __init__(s): s.calls = []; s.orders = []; s.fail = []; s.tokens = 0; s.fill = 0; s.hour = "100000"; s.n = 700
+    def post(s, u, data, timeout): assert data["grant_type"] == "client_credentials" and data["scope"] == "login"; s.tokens += 1; return R(dict(access_token=f"t{s.tokens}", token_type="Bearer", expires_in=43200))
+    def request(s, m, u, headers, timeout, params=None, json=None):
+        path = u.split(":9443")[1]; q = params or json or {}; s.calls.append((m, path, q, headers)); assert len(headers["mac_address"]) == 12 and headers["authorization"].startswith("Bearer t")
+        if s.fail:
+            e = s.fail.pop(0)
+            if isinstance(e, Exception): raise e
+            if e is not None: return e
+        if path.endswith("/ticks"): assert q == dict(mrkt_div_code="OV", mrkt_cls_code="AX", iscd=q["iscd"], dely_rltm_cls_code="0"); return R(dict(rsp_cd="0000", tr_cont="1", tr_cont_key="k", data=[dict(hour=s.hour, prpr="40.1200"), dict(hour="093001", prpr="39.0000")]))
+        if path.endswith("/holdings"):
+            h = lambda k, n, c="1": dict(ovrs_stck_symb_iscd=k, rmnd_dqty=n, rmnd_clcd=c)
+            if q.get("tr_cont") == "1": assert q["tr_cont_key"] == "KEY   "; return R(dict(rsp_cd="5766", data=[h("SOXL", "12.0000000000"), h("SOXL", "0.5000000000", "2")]))
+            return R(dict(rsp_cd="5762", tr_cont="1", tr_cont_key="KEY   ", data=[h("AAPL", "3.0000000000")]))
+        if path.endswith("/estimate"): return R(dict(rsp_cd="5766", tr_cont="0", data=[dict(crcd="HKD", oder_crnc_oder_able_camt="9"), dict(crcd="USD", oder_crnc_oder_able_camt="1000.5000")]))
+        if path.endswith("/today"): return R(dict(rsp_cd="5766" if s.orders else "5820", tr_cont="0", data=s.orders))
+        s.n += 1
+        if path.endswith("/cancel"):
+            o = next(o for o in s.orders if o["oder_no"] == q["orgl_oder_no"]); o["cncl_cnfr_qty"] = q["odqt"]; o["ncnt_qty"] = 0; s.orders.append(dict(o, oder_no=s.n, orgl_oder_no=o["oder_no"], oder_rctf_cncl_cls_code="2")); return R(dict(rsp_cd="0001", data=dict(oder_no=s.n, warn_cls_code="0", warn_msg="")))
+        f = min(s.fill, q["odqt"]); s.orders.append(dict(oder_no=s.n, orgl_oder_no=0, ovrs_stck_symb_iscd=q["ovrs_stck_symb_iscd"], seln_byov_clcd="2" if path.endswith("/buy") else "1", odqt=q["odqt"], cntg_qty=f, cntg_crnc_prc="40.10000000" if f else "0.00000000", ncnt_qty=q["odqt"] - f, cncl_cnfr_qty=0, oder_rctf_cncl_cls_code="0", ovrs_stck_oder_stat_cls_code="0", ovrs_stck_rfus_reas="")); return R(dict(rsp_cd="0001", rsp_msg="주문이 완료되었습니다.", tr_cont="0", data=dict(oder_no=s.n, warn_cls_code="0", warn_msg="")))
 @pytest.fixture
-def kis(tmp_path, monkeypatch):
-    for k, v in dict(KIS_APP_KEY="abcdefgh", KIS_APP_SECRET="s", KIS_ACCOUNT="12345678-01").items(): monkeypatch.setenv(k, v)
-    def f(live): b = KisBroker(live, str(tmp_path), Http()); b.gap = 0; return b
-    return f
-@pytest.mark.parametrize("live,buy,sell,host", [(True, "TTTT1002U", "TTTT1006U", "openapi."), (False, "VTTT1002U", "VTTT1001U", "openapivts.")])
-def test_kis_orders(kis, live, buy, sell, host, tmp_path):
-    b = kis(live); assert b.submit("SOXL", "buy", 10, 40.123) == "0000000077"; m, u, tr, q = b.http.calls[-1]; assert tr == buy and host in u and q["OVRS_ORD_UNPR"] == "40.12" and q["ORD_QTY"] == "10" and q["OVRS_EXCG_CD"] == "AMEX" and q["SLL_TYPE"] == "" and q["CANO"] == "12345678"
-    b.submit("SOXS", "sell", 5, 9.); assert b.http.calls[-1][2] == sell and b.http.calls[-1][3]["SLL_TYPE"] == "00"
-    assert b.positions() == dict(SOXL=12) and b.buying_power("SOXL", 40.) == 1000.5 and b.status("77", "SOXL") == dict(found=True, filled=3, avg=40.12, open=7) and b.recent("SOXL", "buy", 10) == ["0000000077"]
-    assert oct(os.stat(b.tok_path).st_mode)[-3:] == "600"
-def test_kis_timeout_sends_once(kis):
-    b = kis(True); b.http.fail = True
-    with pytest.raises(UnknownOrder): b.submit("SOXL", "buy", 10, 40.)
-    assert len(b.http.calls) == 1
-def test_kis_first_quote_is_not_trusted(kis):
-    b = kis(True); assert b.quote("SOXL")[1].year == 1970 and b.quote("SOXL")[1].year > 2000
+def mz(tmp_path, monkeypatch):
+    for k, v in dict(MERITZ_APP_KEY="appkey-1", MERITZ_APP_SECRET="s", MERITZ_MAC="a1:b2:c3:d4:e5:f6").items(): monkeypatch.setenv(k, v)
+    monkeypatch.setattr("v4_brokers.time.sleep", lambda x: None); b = MeritzBroker(str(tmp_path), Http()); b.now = lambda: pd.Timestamp("2026-12-22 10:00:20", tz="America/New_York"); return b
+E_ = lambda c, code=500: R(dict(rsp_cd=c, rsp_msg="오류", rsp_sub_msg="상세"), code)
+def test_mz_order_flow(mz):
+    mz.http.fill = 3; o = mz.submit("SOXL", "buy", 10, 40.126); m, u, q, h = mz.http.calls[-1]; assert (m, u) == ("POST", "/trading/v1/overseas/orders/buy") and h["mac_address"] == "A1B2C3D4E5F6"
+    assert q == dict(ovrs_stck_symb_iscd="SOXL", ovrs_exch_vndr_idno="0066", oder_cls_code="01", oder_cond_cls_code="0", odqt=10, ovrs_stck_oder_prc="40.13") and type(q["odqt"]) is int
+    assert mz.status(o, "SOXL") == dict(found=True, filled=3, avg=40.1, open=7) and mz.recent("SOXL", "buy", 10) == [o] and mz.recent("SOXL", "sell", 10) == [] and not mz.status("999", "SOXL")["found"]
+    mz.cancel(o, "SOXL", 7); assert mz.http.calls[-1][2] == dict(oder_date="20261222", orgl_oder_no=int(o), oder_cls_code="01", odqt=7); assert mz.status(o, "SOXL") == dict(found=True, filled=3, avg=40.1, open=0) and mz.recent("SOXL", "buy", 10) == [o]
+    mz.submit("SOXS", "sell", 5, 9.); assert mz.http.calls[-1][1].endswith("/sell"); assert mz.positions() == dict(SOXL=12) and mz.buying_power("SOXL", 40.) == 1000.5
+def test_mz_unfinished_order_is_not_called_done(mz):
+    o = mz.submit("SOXL", "buy", 10, 40.); mz.http.orders[0]["ncnt_qty"] = 0; assert mz.status(o, "SOXL")["open"] == 10; mz.http.orders[0].update(ovrs_stck_oder_stat_cls_code="1", ovrs_stck_rfus_reas="거부"); assert mz.status(o, "SOXL")["open"] == 0
+@pytest.mark.parametrize("bad,exc", [(requests.Timeout(), UnknownOrder), (R(None, 502), UnknownOrder), (E_("EGW00002"), UnknownOrder), (R(dict(rsp_cd="0001", data={})), UnknownOrder), (E_("6207"), BrokerError), (E_("EGW00200"), BrokerError), (E_("EGW00123"), BrokerError), (R(dict(rsp_cd="0001", data=dict(oder_no=5, warn_cls_code="1", warn_msg="금액 경고"))), BrokerError)])
+def test_mz_order_sent_once(mz, bad, exc):
+    mz.http.fail = [bad]
+    with pytest.raises(exc): mz.submit("SOXL", "buy", 10, 40.)
+    assert len(mz.http.calls) == 1
+def test_mz_warning_confirm_is_opt_in(mz):
+    w = lambda c: R(dict(rsp_cd="0001", data=dict(oder_no=5, warn_cls_code=c, warn_msg="경고"))); mz.confirm = True; mz.http.fail = [w("1")]; mz.submit("SOXL", "buy", 10, 40.); assert [c[2].get("warn_cnfr_yn") for c in mz.http.calls] == [None, "Y"]
+    for c in "23":
+        mz.http.fail = [w(c)]; n = len(mz.http.calls)
+        with pytest.raises(BrokerError): mz.submit("SOXL", "buy", 10, 40.)
+        assert len(mz.http.calls) == n + 1
+def test_mz_queries_retry_and_refresh_token(mz, tmp_path):
+    mz.http.fail = [E_("EGW00123"), E_("EGW00200"), requests.Timeout()]; assert mz.buying_power("SOXL", 1) == 1000.5 and mz.http.tokens == 2 and oct(os.stat(mz.tok_path).st_mode)[-3:] == "600"
+    b = MeritzBroker(str(tmp_path), Http()); b.now = mz.now; b.quote("SOXL"); assert b.http.tokens == 0 and b.http.calls[0][3]["authorization"] == "Bearer t2"      # 토큰 재사용
+    mz.http.fail = [E_("0760")]; n = len(mz.http.calls)
+    with pytest.raises(BrokerError, match="0760 오류 상세"): mz.positions()
+    assert len(mz.http.calls) == n + 1
+def test_mz_quote_time(mz):
+    p, t = mz.quote("SOXL"); assert p == 40.12 and t == pd.Timestamp("2026-12-22 15:00:00", tz="UTC"); mz.http.hour = "155959"; assert mz.quote("SOXL")[1] == pd.Timestamp("2026-12-21 20:59:59", tz="UTC")     # 어제 체결
+def test_mz_paper_never_orders(mz, tmp_path):
+    b = PaperBroker(mz, str(tmp_path / "p.json")); b.submit("SOXL", "buy", 5, 41.); assert b.positions() == dict(SOXL=5) and all(c[0] == "GET" for c in mz.http.calls)
+def test_mz_trial(mz, monkeypatch):
+    real = pd.Timestamp.now("UTC"); mz.quote = lambda k: (9., real); assert v4_bot.trial(mz, 0) and [c[1].split("/")[-1] for c in mz.http.calls if c[0] == "POST"] == ["buy", "cancel"] and mz.http.calls[0][2]["ovrs_stck_oder_prc"] == "8.10"
+    mz.quote = lambda k: (9., real - pd.Timedelta(minutes=20))
+    with pytest.raises(SystemExit): v4_bot.trial(mz, 0)
+def test_mz_with_bot(mz, tmp_path):
+    """봇의 주문 절차가 메리츠 연결부로 끝까지 도는지: 부분 체결 -> 취소 -> 재주문"""
+    c = Clk(); f = Feed(c); f.set(i0); c.t = f.op; mz.positions = lambda: {}; mz.quote = lambda k: (40., c.t); bot = Bot(mz, f, str(tmp_path / "b.json"), 5000., c); mz.http.fill = 9; bot.to(20, 0)
+    assert bot.st["pos"]["SOXL"] == 20 and abs(bot.st["cash"] - (5000 - 20 * 40.1 * 1.0004)) < 1e-6 and [c[1].split("/")[-1] for c in mz.http.calls if c[0] == "POST"] == ["buy", "cancel", "buy", "cancel", "buy"]
